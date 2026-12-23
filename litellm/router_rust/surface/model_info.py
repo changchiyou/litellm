@@ -864,7 +864,7 @@ class HostModelInfo:
         ):
             configured: Final = _MODEL_INFO_ADAPTER.validate_python(cached.deployment["model_info"])
             limits: Final = (
-                openrouter_catalog_limits_for_model(cached.limits_by_model, model)
+                openrouter_catalog_limits_for_model(cached.limits_by_model, model.removeprefix("litellm_proxy/"))
                 if model is not None and cached.limits_by_model
                 else cached.limits
             )

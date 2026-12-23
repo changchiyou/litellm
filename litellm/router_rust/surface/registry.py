@@ -1243,21 +1243,33 @@ class HostRegistry(HostModelInfo):
         from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
         from litellm.llms.openai_like.model_info import (
             MODEL_INFO_DISCOVERY_PROVIDERS,
+            get_openai_compatible_model_catalog,
             get_openai_compatible_model_info,
         )
         from litellm.utils import aresolve_api_key_secret_reference
 
-        if provider not in MODEL_INFO_DISCOVERY_PROVIDERS or api_base is None or "*" in model:
+        is_wildcard: Final = "*" in model
+        if provider not in MODEL_INFO_DISCOVERY_PROVIDERS or api_base is None:
+            return None
+        if is_wildcard and provider != LlmProviders.LITELLM_PROXY.value:
             return None
         resolved_key: Final = await aresolve_api_key_secret_reference(
             api_key, model=model, llm_provider=provider, upstream=MappingProxyType({"api_base": params.api_base})
         )
+        headers: Final = _model_info_request_headers(params, resolved_key)
+        http_client: Final = client or get_async_httpx_client(llm_provider=LlmProviders.OPENAI)
+        cache: Final = self._core_cache.in_memory_cache
+        if is_wildcard:
+            catalog: Final = await get_openai_compatible_model_catalog(
+                api_base=api_base, headers=headers, client=http_client, cache=cache
+            )
+            if catalog is None:
+                return None
+            return DiscoveredDeploymentModelInfo(
+                deployment=raw_deployment, limits=MappingProxyType({}), limits_by_model=catalog
+            )
         limits: Final = await get_openai_compatible_model_info(
-            model=model,
-            api_base=api_base,
-            headers=_model_info_request_headers(params, resolved_key),
-            client=client or get_async_httpx_client(llm_provider=LlmProviders.OPENAI),
-            cache=self._core_cache.in_memory_cache,
+            model=model, api_base=api_base, headers=headers, client=http_client, cache=cache
         )
         if limits is None:
             return None

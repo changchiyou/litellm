@@ -253,6 +253,82 @@ async def test_openrouter_catalog_limits_reach_every_model_info_route(
     changed_in_place()
 
 
+async def test_upstream_litellm_proxy_limits_reach_every_model_info_route(
+    client: TestClient,
+    auth_as: Callable[[], AbstractContextManager[object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    upstream_params: Final = {"api_base": "https://upstream-proxy.test/v1", "api_key": "upstream-key"}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "named",
+                "litellm_params": {"model": "litellm_proxy/vendor/capped", **upstream_params},
+                "model_info": {"id": "named-deployment"},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "litellm_proxy/*", **upstream_params},
+                "model_info": {"id": "wildcard-deployment"},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.get_model_list())
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    catalog: Final = {
+        "data": [
+            {"id": "vendor/capped", "max_input_tokens": 4096, "max_output_tokens": 1024},
+            {"id": "input-only", "max_input_tokens": 8192},
+            {"id": "unlimited"},
+        ]
+    }
+    expected: Final = {
+        "named": (4096, 1024),
+        "openai/vendor/capped": (4096, 1024),
+        "openai/input-only": (8192, None),
+        "openai/unlimited": (None, None),
+    }
+
+    def limits_by_name(rows: list[dict[str, object]], name_key: str) -> dict[object, tuple[object, object]]:
+        return {
+            row[name_key]: (row.get("max_input_tokens"), row.get("max_output_tokens"))
+            for row in rows
+            if row[name_key] in expected
+        }
+
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=catalog))
+    ) as upstream:
+        handler.client = upstream
+        litellm.in_memory_llm_clients_cache.set_cache("async_httpx_clientopenai", handler)
+        await proxy_server.ProxyStartupEvent.refresh_model_info()
+        with respx.mock(assert_all_called=False) as sync_upstream, auth_as():
+            sync_upstream.get("https://upstream-proxy.test/v1/models").mock(
+                return_value=httpx.Response(200, json=catalog)
+            )
+            for path in ("/v1/model/info", "/model/info"):
+                info_response: Final = client.get(path)
+                assert info_response.status_code == 200, info_response.text
+                rows: Final = [
+                    {"model_name": row["model_name"], **row["model_info"]} for row in info_response.json()["data"]
+                ]
+                assert limits_by_name(rows, "model_name") == expected
+            group_response: Final = client.get("/model_group/info")
+            assert group_response.status_code == 200, group_response.text
+            assert limits_by_name(group_response.json()["data"], "model_group") == expected
+            models_response: Final = client.get("/v1/models")
+            assert models_response.status_code == 200, models_response.text
+            assert limits_by_name(models_response.json()["data"], "id") == expected
+    changed_in_place()
+
+
 # ---------------------------------------------------------------------------
 # GET /v2/model/info
 # ---------------------------------------------------------------------------

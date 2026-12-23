@@ -16,7 +16,9 @@ from litellm.utils import add_path_to_api_base
 
 MODEL_INFO_REFRESH_SECONDS: Final = 300
 MODEL_INFO_REFRESH_CONCURRENCY: Final = 8
-MODEL_INFO_DISCOVERY_PROVIDERS: Final = frozenset({"hosted_vllm", "openai", "text-completion-openai", "openai_like"})
+MODEL_INFO_DISCOVERY_PROVIDERS: Final = frozenset(
+    {"hosted_vllm", "openai", "text-completion-openai", "openai_like", "litellm_proxy"}
+)
 _EMPTY_LIMITS: Final[Mapping[str, int]] = MappingProxyType({})
 _DISCOVERY_TIMEOUT: Final = httpx.Timeout(5.0)
 _FETCH_LOCKS: Final[weakref.WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock]] = (
@@ -142,6 +144,18 @@ async def get_cached_model_limits(
         )
 
 
+async def get_openai_compatible_model_catalog(
+    *, api_base: str, headers: Mapping[str, str], client: AsyncHTTPHandler, cache: ModelLimitsCache
+) -> Mapping[str, Mapping[str, int]] | None:
+    return await get_cached_model_limits(
+        url=add_path_to_api_base(api_base, "/v1/models"),
+        headers=headers,
+        parse=_limits_of_first_card_per_id,
+        client=client,
+        cache=cache,
+    )
+
+
 async def get_openai_compatible_model_info(
     *,
     model: str,
@@ -150,11 +164,7 @@ async def get_openai_compatible_model_info(
     client: AsyncHTTPHandler,
     cache: ModelLimitsCache,
 ) -> Mapping[str, int] | None:
-    limits: Final = await get_cached_model_limits(
-        url=add_path_to_api_base(api_base, "/v1/models"),
-        headers=headers,
-        parse=_limits_of_first_card_per_id,
-        client=client,
-        cache=cache,
+    limits: Final = await get_openai_compatible_model_catalog(
+        api_base=api_base, headers=headers, client=client, cache=cache
     )
     return None if limits is None else limits.get(model, _EMPTY_LIMITS)
